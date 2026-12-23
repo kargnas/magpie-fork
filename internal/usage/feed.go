@@ -32,8 +32,10 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"hash/fnv"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"slices"
@@ -43,6 +45,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/yetone/magpie/internal/filelock"
 	"github.com/yetone/magpie/internal/provider"
 	"github.com/yetone/magpie/internal/sessions"
 )
@@ -109,9 +112,18 @@ type feedLine struct {
 	At    int64  `json:"t,omitempty"`
 }
 
+type feedFileStamp struct {
+	path   string
+	info   os.FileInfo
+	size   int64
+	mod    time.Time
+	change string
+}
+
 var feed struct {
 	sync.Mutex
 	loaded  bool
+	file    feedFileStamp
 	epoch   string
 	seq     int64
 	floor   int64
@@ -167,8 +179,76 @@ func FeedPath() string { return filepath.Join(filepath.Dir(provider.Path()), "us
 func ResetFeedForTest() {
 	feed.Lock()
 	defer feed.Unlock()
-	feed.loaded, feed.entries, feed.memo = false, nil, nil
+	feed.loaded, feed.file, feed.entries, feed.memo = false, feedFileStamp{}, nil, nil
 	feed.base, feed.byTime, feed.order = nil, nil, nil
+}
+
+func statFeedFile(path string) feedFileStamp {
+	info, err := statLogFile(path)
+	if err != nil {
+		return feedFileStamp{path: path}
+	}
+	return feedFileStamp{
+		path:   path,
+		info:   info,
+		size:   info.Size(),
+		mod:    info.ModTime(),
+		change: logChangeStamp(info),
+	}
+}
+
+func feedFileSame(a, b feedFileStamp) bool {
+	if a.path == "" || a.path != b.path || a.info == nil || b.info == nil {
+		return false
+	}
+	return sameLogFile(a.info, b.info) && a.size == b.size && a.mod.Equal(b.mod) && a.change == b.change
+}
+
+// feedLockWait is how long a feed read waits for another magpie to finish
+// updating usage-feed.jsonl before answering ErrQueryBusy. A var for tests.
+var feedLockWait = filelock.Wait
+
+func lockFeedFile(ctx context.Context, path string) (func(), error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o600)
+	if errors.Is(err, fs.ErrNotExist) {
+		if mkErr := os.MkdirAll(filepath.Dir(path), 0o700); mkErr != nil {
+			return nil, mkErr
+		}
+		f, err = os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o600)
+	}
+	if err != nil {
+		return nil, err
+	}
+	start := time.Now()
+	for {
+		got, err := filelock.TryLock(f)
+		if err != nil {
+			// A filesystem without flock support (such as NFS without lockd).
+			f.Close()
+			return func() {}, nil
+		}
+		if got {
+			return func() {
+				filelock.Unlock(f)
+				f.Close()
+			}, nil
+		}
+		if time.Since(start) >= feedLockWait {
+			f.Close()
+			return nil, ErrQueryBusy
+		}
+		t := time.NewTimer(5 * time.Millisecond)
+		select {
+		case <-ctx.Done():
+			t.Stop()
+			f.Close()
+			return nil, ctx.Err()
+		case <-t.C:
+		}
+	}
 }
 
 // feedAgent is the agent that made a row's call, as its record had it
@@ -263,9 +343,15 @@ func FeedReadContext(ctx context.Context, req FeedRequest) (FeedPage, error) {
 		return FeedPage{}, err
 	}
 	defer let()
+	path := FeedPath()
+	unlock, err := lockFeedFile(ctx, path+".lock")
+	if err != nil {
+		return FeedPage{}, err
+	}
+	defer unlock()
 	feed.Lock()
 	defer feed.Unlock()
-	if !feed.loaded {
+	if !feed.loaded || !feedFileSame(feed.file, statFeedFile(path)) {
 		feedLoad()
 	}
 	if feed.failure != nil {
@@ -639,16 +725,22 @@ func feedPrune(now time.Time) {
 	if len(feed.order) > 2*len(feed.entries)+10000 {
 		feedOrder() // mostly changes changed again since
 	}
-	if now.Sub(feed.pruned) < time.Hour && feed.lines < 2*len(feed.entries)+10000 {
+	bloated := feed.lines >= 2*len(feed.entries)+10000
+	if now.Sub(feed.pruned) < time.Hour && !bloated {
 		return
 	}
 	feed.pruned = now
 	cut := now.Add(-FeedKeep).Unix()
+	pruned := false
 	for id, e := range feed.entries {
 		if e.gone && e.at < cut {
 			feed.floor = max(feed.floor, e.seq)
 			delete(feed.entries, id)
+			pruned = true
 		}
+	}
+	if !pruned && !bloated {
+		return
 	}
 	if err := feedRewrite(); err != nil {
 		feed.pruned = time.Time{} // try again on the next read
@@ -691,6 +783,9 @@ func feedAppend(ls []feedLine) error {
 	}
 	if err == nil {
 		feed.lines += len(ls)
+		feed.file = statFeedFile(FeedPath())
+	} else {
+		feed.file = feedFileStamp{}
 	}
 	return err
 }
@@ -704,10 +799,12 @@ func feedRewrite() error {
 	}
 	path := FeedPath()
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		feed.file = feedFileStamp{}
 		return err
 	}
 	out, err := os.CreateTemp(filepath.Dir(path), ".usage-feed-*.jsonl")
 	if err != nil {
+		feed.file = feedFileStamp{}
 		return err
 	}
 	defer os.Remove(out.Name())
@@ -719,12 +816,15 @@ func feedRewrite() error {
 		err = closeErr
 	}
 	if err != nil {
+		feed.file = feedFileStamp{}
 		return err
 	}
 	if err := os.Rename(out.Name(), path); err != nil {
+		feed.file = feedFileStamp{}
 		return err
 	}
 	feed.lines = len(feed.entries) + 1
+	feed.file = statFeedFile(path)
 	return nil
 }
 
@@ -732,6 +832,7 @@ func feedRewrite() error {
 // feed: a new epoch, so a client holding a cursor of the old is told.
 func feedLoad() {
 	feed.loaded = true
+	feed.file = feedFileStamp{}
 	feed.entries = map[string]*feedEntry{}
 	feed.seq, feed.floor, feed.lines, feed.memo = 0, 0, 0, nil
 	feed.failure, feed.scanned = nil, ""
@@ -800,6 +901,8 @@ func feedLoad() {
 		// keep what was whole, and write it without the torn end
 		if err := feedRewrite(); err != nil {
 			feed.failure = err
+			return
 		}
 	}
+	feed.file = statFeedFile(FeedPath())
 }
