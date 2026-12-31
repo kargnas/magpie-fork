@@ -10,7 +10,9 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
+	"time"
 
 	"github.com/yetone/magpie/internal/lazyre"
 	"github.com/yetone/magpie/internal/uncpath"
@@ -88,7 +90,54 @@ func SystemSaid(text string) string {
 // through a shared magpie): unknown, never "no". So is a folder on a
 // stranger's computer, which isn't looked at: dir is what a request says,
 // and Windows would send that computer the user's sign-in.
+//
+// "" too when the disk hasn't answered in gitWait. An open() can be held
+// for good, by macOS on a removable volume until the user allows it or by
+// a share that went away, and it can't be called off: that look goes on in
+// the background, and no other look at dir starts until it is back.
 func GitOnDisk(dir string) string {
+	gitLooks.Lock()
+	l := gitLooks.out[dir]
+	if l == nil {
+		l = &gitLook{done: make(chan struct{}), until: time.Now().Add(gitWait)}
+		gitLooks.out[dir] = l
+		go func() {
+			git := lookForGit(dir)
+			gitLooks.Lock()
+			l.git = git
+			delete(gitLooks.out, dir)
+			gitLooks.Unlock()
+			close(l.done)
+		}()
+	}
+	gitLooks.Unlock()
+	t := time.NewTimer(time.Until(l.until))
+	defer t.Stop()
+	select {
+	case <-l.done:
+		return l.git
+	case <-t.C:
+		return ""
+	}
+}
+
+// gitWait is how long a request waits for the disk to say whether its
+// folder is in a git repository.
+const gitWait = 2 * time.Second
+
+// gitLook is a look at a folder's disk that isn't back yet.
+type gitLook struct {
+	done  chan struct{} // closed once git is set
+	until time.Time     // when it is no longer waited for
+	git   string
+}
+
+var gitLooks = struct {
+	sync.Mutex
+	out map[string]*gitLook // by folder
+}{out: map[string]*gitLook{}}
+
+func lookForGit(dir string) string {
 	if !filepath.IsAbs(dir) || uncpath.Refusal(dir) != "" {
 		return ""
 	}
